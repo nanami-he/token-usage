@@ -17,6 +17,7 @@ func L(_ cn: String, _ en: String) -> String { zh ? cn : en }
 let monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
+let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Token Usage"
 struct Model: Decodable {
   let name: String; let tokens: Double
   let label: String   // short name, computed once here: doing it while drawing made switching lag
@@ -43,8 +44,12 @@ struct Scope: Decodable {
 struct Month: Decodable, Identifiable {
   let period: String; let tokens, cost: Double; let src: [String: [Double]]
   var projTokens, projCost: Double?   // only for a month still in progress
+  var from: String?   // first month, when one bar covers several
   var id: String { period }
-  var name: String { let m = Int(period.suffix(2)) ?? 1; return zh ? "\(m)月" : monthNames[m - 1] }
+  var name: String {
+    let ns = [from, period].compactMap { $0.flatMap { Int($0.suffix(2)) } }
+    return zh ? ns.map(String.init).joined(separator: "–") + "月" : ns.map { monthNames[$0 - 1] }.joined(separator: "–")
+  }
   func value(_ m: Metric) -> Double { m == .tokens ? tokens : cost }
   func part(_ who: String, _ m: Metric) -> Double { (src[who] ?? [0, 0])[m == .tokens ? 0 : 1] }
   func projected(_ m: Metric) -> Double? { m == .tokens ? projTokens : projCost }
@@ -56,7 +61,7 @@ struct Session: Decodable, Identifiable {
 struct Sessions: Decodable { let count: Int; let rows: [Session] }
 struct Machine: Decodable, Identifiable {
   let id, name: String
-  var title: String { id == "local" ? L("本机", "This Mac") : name }
+  var title: String { name.isEmpty ? L("本机", "This Mac") : name }
 }
 // machines.json: the other computers to read over SSH
 struct Remote: Codable, Identifiable, Equatable { var id, name, ssh, system: String }
@@ -100,6 +105,7 @@ func shortName(_ name: String) -> String {
   let n = makeShortName(name); shortNames[name] = n; return n
 }
 func makeShortName(_ name: String) -> String {
+    if name == "unknown" { return L("其他模型", "Other models") }
     var n = name.replacing(/^\[\w+\]\s*/, with: "").replacing(/\s*·\s*openclaw$/, with: "")
       .replacing(/^[\w.-]+\//, with: "").replacing(/:free$/, with: "")
     if n == n.lowercased(), n.contains("-") {
@@ -199,7 +205,7 @@ func pct(_ a: Double, _ b: Double) -> String { let p = b > 0 ? a/b*100 : 0; retu
     busy = false; job = nil
     if let error { note = error; if usage == nil { broken = error }; return }
     note = failed.isEmpty ? "" : failed.joined(separator: L("、", ", ")) + L(" 没连上，沿用上次的数", " offline, kept old data")
-    hint = blocked && !failed.isEmpty ? L("连不上时，先看系统设置 › 隐私与安全性 › 本地网络里有没有允许 Token Usage，再点刷新。", "If a machine is on but cannot be reached, allow Token Usage in System Settings › Privacy & Security › Local Network, then refresh.") : ""
+    hint = blocked && !failed.isEmpty ? L("连不上时，先看系统设置 › 隐私与安全性 › 本地网络里有没有允许 \(appName)，再点刷新。", "If a machine is on but cannot be reached, allow \(appName) in System Settings › Privacy & Security › Local Network, then refresh.") : ""
     load()
   }
 }
@@ -349,7 +355,7 @@ struct Monthly: View {
   }
   func compare(_ m: Month?) -> String {
     guard let m, let i = months.firstIndex(where: { $0.id == m.id }) else { return "" }
-    guard i > 0, months[i-1].value(metric) > 0 else { return "" }
+    guard i > 0, months[i-1].from == nil, months[i-1].value(metric) > 0 else { return "" }
     let p = m.projected(metric)
     let x = num((p ?? m.value(metric)) / months[i-1].value(metric), 1)
     if !zh { return (p == nil ? "" : "on track for ") + x + "× last month" }
@@ -566,6 +572,7 @@ struct Root: View {
   @State private var metric = Metric.tokens
   @AppStorage("page") private var page = "overview"
   @AppStorage("light") private var light = false
+  @AppStorage("userName") private var userName = ""
 
   var subtitle: String {
     if store.busy { return L("正在统计，大约 1 分钟", "Refreshing, about a minute") }
@@ -607,8 +614,13 @@ struct Root: View {
           .pickerStyle(.segmented).labelsHidden()
       }
       ToolbarItem(placement: .primaryAction) {
-        Text(subtitle).font(.system(size: 11)).monospacedDigit().foregroundStyle(dim).lineLimit(1)
-          .frame(width: 222, alignment: .trailing).padding(.trailing, 4).help(subtitle)
+        let who = store.busy || !store.note.isEmpty || store.usage == nil ? "" : userName.trimmingCharacters(in: .whitespaces)
+        HStack(spacing: 4) {
+          if !who.isEmpty { Text(who + (zh ? "" : " ·")).fontWeight(.medium).foregroundStyle(ink).truncationMode(.tail) }
+          Text(subtitle).foregroundStyle(dim).layoutPriority(1)
+        }
+        .font(.system(size: 11)).monospacedDigit().lineLimit(1)
+        .frame(width: userName.isEmpty ? 222 : 320, alignment: .trailing).padding(.trailing, 4).help([who, subtitle].filter { !$0.isEmpty }.joined(separator: " "))
       }.plainOnGlass()
       ToolbarItem(placement: .primaryAction) {
         Button { light.toggle() } label: { Label(light ? L("换成深色", "Switch to Dark") : L("换成浅色", "Switch to Light"), systemImage: light ? "moon" : "sun.max") }
@@ -677,10 +689,12 @@ struct Preferences: View {
   @ObservedObject var store: Store
   @AppStorage("lang") private var lang = "auto"
   @AppStorage("light") private var light = false
+  @AppStorage("userName") private var userName = ""
   @AppStorage("hideTitles") private var hideTitles = false
   @State private var adding = false
   var body: some View {
     Form {
+      TextField(L("用户名", "Your name"), text: $userName, prompt: Text(L("选填，显示在右上角", "Optional, shown at the top right")))
       Picker(L("语言", "Language"), selection: Binding(get: { lang }, set: { lang = $0; store.relabel() })) {
         Text(L("跟随系统", "System")).tag("auto"); Text("English").tag("en"); Text("中文").tag("zh")
       }

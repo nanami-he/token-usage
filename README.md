@@ -34,6 +34,23 @@ This Mac is counted automatically. To add another one, open Settings › Machine
 
 macOS asks once whether the app may use the local network. If a machine cannot be reached, check System Settings › Privacy & Security › Local Network.
 
+## Extra logs
+
+Optional. Put an `extra.json` in `~/Library/Application Support/TokenUsage` to count logs kept in unusual places on this Mac:
+
+```json
+{
+  "name": "MacBook",
+  "sources": [
+    { "id": "agents", "name": "My agents", "codexHome": "~/agents/*/codex-home" },
+    { "id": "script", "name": "My script", "usageFile": "~/scripts/usage.json" }
+  ]
+}
+```
+
+- `codexHome`: other Codex home folders. `*` matches one folder name.
+- `usageFile`: a file your own script writes, as `{ "daily": [{ "date": "2026-01-31", "model": "…", "input_tokens": 0, "output_tokens": 0 }] }`.
+
 ## Good to know
 
 - **Your data stays on your computers.** The app reads local logs, and other machines over your own SSH. It has no account and no server. `npx` downloads ccusage from npm, and ccusage has its own anonymous telemetry, which `ccusage telemetry` controls.

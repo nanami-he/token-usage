@@ -5,8 +5,9 @@ const O = globalThis.OPT, home = os.homedir(), win = process.platform === 'win32
 const TOP = 80;
 
 const cc = (...a) => new Promise((ok, no) => {
-  execFile(win ? 'npx.cmd' : 'npx', ['-y', 'ccusage@20', ...a, '--json'],
-    { shell: win, maxBuffer: 1 << 29, windowsHide: true, timeout: 240000 },
+  const env = O.codexHomes ? { ...process.env, CODEX_HOME: O.codexHomes } : process.env;
+  execFile(win ? 'npx.cmd' : 'npx', ['-y', 'ccusage@20', ...(O.codexHomes ? ['codex'] : []), ...a, '--json'],
+    { env, shell: win, maxBuffer: 1 << 29, windowsHide: true, timeout: 240000 },
     (e, out) => { if (e) return no(e); try { ok(JSON.parse(out)); } catch (x) { no(x); } });
 });
 
@@ -59,6 +60,7 @@ function describe(f) {
     else if (q.type === 'message' && q.role === 'user') us.push(textOf(q.content));
     else if (q.type === 'user_message') us.push(q.message || '');
   }
+  if (O.title) title = (us.join('\n').match(new RegExp(O.title)) || [title])[0].trim();
   return { title: title || firstLine(us), project: project(cwd) };
 }
 function claudeFiles() {
@@ -68,10 +70,10 @@ function claudeFiles() {
   return idx;
 }
 function addTitles(sets) {
-  const homes = (process.env.CODEX_HOME || path.join(home, '.codex')).split(',');
+  const homes = (O.codexHomes || process.env.CODEX_HOME || path.join(home, '.codex')).split(',');
   const names = {};
   for (const h of homes) try { for (const l of fs.readFileSync(path.join(h, 'session_index.jsonl'), 'utf8').split('\n')) if (l) { const o = JSON.parse(l); names[o.id] = o.thread_name; } } catch {}
-  const files = claudeFiles(), seen = {};
+  const files = O.codexHomes ? {} : claudeFiles(), seen = {};
   for (const s of sets) for (const r of s.rows) {
     if (!seen[r.id]) {
       let d = { title: '', project: '' };
@@ -117,8 +119,11 @@ function plus(days, day, model, v) {
     ...[O.month, O.week, O.day].map(d => cc('session', '--since', d.replace(/-/g, '')))]);
   const S = { TOTAL: trim(all), MONTH: trim(month), WEEK: trim(week), DAY: trim(day) };
   addTitles(Object.values(S));
-  const days = desktopDays();
-  for (const e of daily.daily || []) for (const m of e.modelBreakdowns || [])
-    plus(days, e.period || e.date, m.modelName, [m.inputTokens, m.outputTokens, m.cacheCreationTokens, m.cacheReadTokens, m.cost]);
+  const days = O.codexHomes ? {} : desktopDays();
+  for (const e of daily.daily || []) {
+    const ms = e.modelBreakdowns || Object.entries(e.models || {}).map(([modelName, m]) => ({ ...m, modelName,
+      cost: m.costUSD ?? (e.totalTokens ? e.costUSD * m.totalTokens / e.totalTokens : 0) }));   // `ccusage codex` prices the day, not each model
+    for (const m of ms) plus(days, e.period || e.date, m.modelName, [m.inputTokens, m.outputTokens, m.cacheCreationTokens, m.cacheReadTokens, m.cost]);
+  }
   process.stdout.write('\n' + O.mark + JSON.stringify({ days, sessions: { day: O.day, ...S } }) + '\n');
 })().catch(e => { console.error(String(e.message || e).slice(0, 300)); process.exitCode = 1; });

@@ -2,7 +2,7 @@
 //   node refresh.js <data dir>             collect, then summarize
 //   node refresh.js <data dir> --summary   summarize what is already on disk
 // Prints one JSON line: { failed: [machine names that could not be read], blocked: maybe macOS local network privacy }
-const fs = require('fs'), path = require('path'), { spawn } = require('child_process');
+const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process');
 const dir = process.argv[2], summaryOnly = process.argv.includes('--summary');
 const MARK = '@@USAGE@@';
 
@@ -14,13 +14,34 @@ const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())
 const now = new Date(), today = ymd(now), month = today.slice(0, 7);
 const weekStart = ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6));
 
-const machines = [{ id: 'local', name: '' }, ...read('machines.json', [])];
+// extra.json is optional and written by hand; see "Extra logs" in the README.
+const extra = read('extra.json', {});
+const machines = [{ id: 'local', name: extra.name || '' }, ...read('machines.json', [])];
 // A Windows PC can have logs on both sides: Windows itself and WSL.
-const sourcesOf = m => m.id === 'local' ? [{ key: 'local' }]
+const sourcesOf = m => m.id === 'local' ? [{ key: 'local' }, ...(extra.sources || []).map(s => ({ ...s, key: 'local/' + s.id, extra: true }))]
   : m.system === 'windows' ? [{ key: m.id + '/win', ssh: m.ssh, cmd: 'cmd /c "node -"' }, { key: m.id + '/wsl', ssh: m.ssh, cmd: 'wsl bash -lic "node -"', optional: true }]
   : [{ key: m.id, ssh: m.ssh, cmd: '$SHELL -lic "node -"' }];
 
+function glob(p) {   // only a whole folder name can be *
+  let found = [''];
+  for (const part of p.replace(/^~/, os.homedir()).split('/').slice(1))
+    found = found.flatMap(d => part !== '*' ? [d + '/' + part] : fs.existsSync(d) && fs.statSync(d).isDirectory() ? fs.readdirSync(d).map(n => d + '/' + n) : []);
+  return found.filter(f => fs.existsSync(f));
+}
+// A JSON file some other tool writes: { daily: [{ date, model, input_tokens, output_tokens }] }
+function readUsageFile(f) {
+  const days = {};
+  for (const r of JSON.parse(fs.readFileSync(f, 'utf8')).daily || []) if (r.date && r.model) {
+    const v = (days[r.date] ||= {})[r.model] ||= [0, 0, 0, 0, 0];
+    v[0] += r.input_tokens || 0; v[1] += r.output_tokens || 0;
+  }
+  return { days };
+}
+
 function collect(s) {
+  const found = s.extra ? glob(s.codexHome || s.usageFile) : [];
+  if (s.extra && !found.length) return Promise.reject(new Error('not found: ' + (s.codexHome || s.usageFile)));
+  if (s.usageFile) return Promise.resolve(readUsageFile(found[0]));
   return new Promise((ok, no) => {
     if (s.ssh && s.ssh.startsWith('-')) return no(new Error('bad host name'));
     const p = s.ssh ? spawn('ssh', ['-o', 'ConnectTimeout=10', '-o', 'BatchMode=yes', s.ssh, s.cmd]) : spawn(process.execPath, ['-']);
@@ -34,14 +55,15 @@ function collect(s) {
       try { ok(JSON.parse(text.slice(i + MARK.length).split('\n')[0])); }
       catch { no(new Error(err.trim().split('\n').pop() || 'no data came back')); }
     });
-    p.stdin.end(`globalThis.OPT=${JSON.stringify({ day: today, week: weekStart, month: month + '-01', mark: MARK })};\n`
+    p.stdin.end(`globalThis.OPT=${JSON.stringify({ day: today, week: weekStart, month: month + '-01', mark: MARK, codexHomes: found.join(','), title: s.title })};\n`
       + fs.readFileSync(path.join(__dirname, 'collect.js'), 'utf8'));
   });
 }
 
 // Tools delete old logs (Claude Code does so after 30 days by default), so days already counted are kept.
-// history: { source: { day: { model: [input, output, cache write, cache read, cost] } } }
-const tokens = v => v[0] + v[1] + v[2] + v[3];
+// history: { source: { day: { model: [input, output, cache write, cache read, cost, tokens of unknown kind] } } }
+// Every source named "<machine>/..." counts for that machine, so older totals can be added by hand; a day may be just a month.
+const tokens = v => v[0] + v[1] + v[2] + v[3] + (v[5] || 0);
 function remember(history, key, days) {
   const h = history[key] ||= {};
   for (const [d, ms] of Object.entries(days)) for (const [m, v] of Object.entries(ms)) {
@@ -63,8 +85,8 @@ const AGENT = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity
 
 function summarize(history, sessions) {
   const rows = [];   // one per machine, day and model
-  for (const m of machines) for (const s of sourcesOf(m))
-    for (const [day, ms] of Object.entries(history[s.key] || {})) for (const [model, v] of Object.entries(ms)) rows.push({ machine: m.id, day, model, v });
+  for (const m of machines) for (const [key, days] of Object.entries(history)) if (key.split('/')[0] === m.id)
+    for (const [day, ms] of Object.entries(days)) for (const [model, v] of Object.entries(ms)) rows.push({ machine: m.id, day, model, v });
 
   const scope = keep => {
     const models = {}, parts = [0, 0, 0, 0]; let total = 0, cost = 0;
@@ -77,11 +99,14 @@ function summarize(history, sessions) {
     return { tokens: total, cost, parts, models: Object.entries(models).map(([name, tokens]) => ({ name, tokens })) };
   };
   const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  const MONTHS = [...new Set(rows.map(r => r.day.slice(0, 7)))].sort().slice(-12).map(period => {
+  const merge = extra.mergeMonths || [];   // [[first, last]]: months that can only be told apart together
+  const barOf = p => (merge.find(([a, b]) => p >= a && p <= b) || [p]).at(-1);
+  const MONTHS = [...new Set(rows.map(r => barOf(r.day.slice(0, 7))))].sort().slice(-12).map(period => {
     const src = Object.fromEntries(machines.map(m => [m.id, [0, 0]]));
-    for (const r of rows) if (r.day.startsWith(period)) { src[r.machine][0] += tokens(r.v); src[r.machine][1] += r.v[4]; }
+    for (const r of rows) if (barOf(r.day.slice(0, 7)) === period) { src[r.machine][0] += tokens(r.v); src[r.machine][1] += r.v[4]; }
     const sum = i => Object.values(src).reduce((n, v) => n + v[i], 0);
-    const row = { period, tokens: sum(0), cost: sum(1), src };
+    const from = (merge.find(([, b]) => b === period) || [])[0];
+    const row = { period, from, tokens: sum(0), cost: sum(1), src };
     if (period === month && now.getDate() < daysInMonth) { const k = daysInMonth / now.getDate(); row.projTokens = row.tokens * k; row.projCost = row.cost * k; }
     return row;
   });
@@ -92,7 +117,7 @@ function summarize(history, sessions) {
     const use = machines.flatMap(m => sourcesOf(m).map(s => ({ m, s, d: sessions[s.key] }))).filter(x => x.d && (k === 'TOTAL' || x.d.day === today));
     SESSIONS[k] = {
       count: use.reduce((n, x) => n + x.d[k].count, 0),
-      rows: use.flatMap(x => x.d[k].rows.map(r => ({ ...r, id: x.s.key + '/' + r.id, machine: x.m.id, agent: AGENT[r.agent] || r.agent,
+      rows: use.flatMap(x => x.d[k].rows.map(r => ({ ...r, id: x.s.key + '/' + r.id, machine: x.m.id, agent: x.s.name || AGENT[r.agent] || r.agent,
         models: r.models.slice(0, 4).map(([n, t]) => ({ name: pretty(n), tokens: t })) }))).sort((a, b) => b.tokens - a.tokens).slice(0, 60),
     };
   }
@@ -110,8 +135,8 @@ function summarize(history, sessions) {
   if (!summaryOnly) {
     await Promise.all(machines.map(async m => {
       const results = await Promise.all(sourcesOf(m).map(async s => {
-        try { const r = await collect(s); remember(history, s.key, r.days); sessions[s.key] = r.sessions; return true; }
-        catch (e) { console.error(`${s.key}: ${e.message}`); if (/No route to host/.test(e.message)) blocked = true; return s.optional && !history[s.key] ? null : false; }
+        try { const r = await collect(s); remember(history, s.key, r.days); if (r.sessions) sessions[s.key] = r.sessions; return true; }
+        catch (e) { console.error(`${s.key}: ${e.message}`); if (/No route to host/.test(e.message)) blocked = true; if (s.extra) { failed.push(s.name || s.id); return null; } return s.optional && !history[s.key] ? null : false; }
       }));
       if (results.includes(false)) { if (m.id === 'local') process.exitCode = 1; else failed.push(m.name); }
     }));
